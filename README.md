@@ -32,7 +32,3 @@
     │   ├── views.py        # 前台页面
     │   └── admin.py        # 后台管理
     └── data/               # 运行时自动生成（数据库+上传文件，已gitignore）
-
-## 📄 License
-
-MIT
