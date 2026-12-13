@@ -3,98 +3,112 @@ import mimetypes
 import os
 import re
 import time
+from urllib.parse import unquote
 
-from .server import route, Response
-from . import db, render
-from .charts import render_chart
+from .server import route, Response, FileResponse
+from . import ai, db, members, render, site_pages
+from .admin import logged_in
 
 
-def _page(title, body):
+def _page(req, title, body):
+    config = ai.settings()
+    administrator = logged_in(req)
+    account = members.member(req)
+    can_chat = administrator or (account and config["audience"] == "everyone")
+    ai_html = ai.widget(config) if config["enabled"] and can_chat else ""
     pages = db.list_pages()
-    nav_extra = "".join(f'<a href="/page/{render.esc(p["slug"])}">{render.esc(p["title"])}</a>'
+    nav_extra = "".join(f'<a data-style="nav-page-{p["id"]}" href="/page/{render.esc(p["slug"])}">{render.esc(p["title"])}</a>'
                         for p in pages)
+    if account:
+        nav_extra += ('<form method="post" action="/member/logout" style="display:inline">'
+                      '<button class="btn gray" type="submit">退出登录</button></form>')
     return render.layout(title, body, db.get_json("theme", {}),
                          db.get_setting("site_title", "PurePy Blog"),
-                         render.music_player(db.get_json("music", {})), nav_extra)
+                         render.music_player(db.get_json("music", {})), nav_extra, ai_html=ai_html)
 
 
 @route("/")
 def index(req):
-    posts = db.list_posts()[:8]
-    cats = db.list_categories()
-    chart = render_chart([{"label": c["name"], "value": c["count"]} for c in cats],
-                         db.get_json("theme", {}).get("chart_type", "bar"))
-    items = "".join(render.post_item(p) for p in posts) or \
-        '<p class="meta">还没有文章，去后台发布第一篇吧。</p>'
-    body = (f'<div class="card"><h1>📊 各分类文章数</h1>{chart}</div>'
-            f'<div class="card"><h1>📝 最新文章</h1>{items}</div>')
-    return Response.html(_page("首页", body))
+    config = site_pages.settings("home")
+    return Response.html(_page(req, config["title"], site_pages.home_content(config)))
 
 
 @route("/post/<pid>")
 def post_detail(req, pid):
     p = db.get_post(int(pid))
     if not p:
-        return Response.html(_page("404", "<div class='card'><h1>文章不存在</h1></div>"), status=404)
+        return Response.html(_page(req, "404", "<div class='card'><h1>文章不存在</h1></div>"), status=404)
     tags = "".join(f'<span class="tag">{render.esc(t.strip())}</span>'
                    for t in (p["tags"] or "").split(",") if t.strip())
     date = time.strftime("%Y-%m-%d %H:%M", time.localtime(p["created_at"]))
-    body = f"""<div class="card"><h1>{render.esc(p['title'])}</h1>
+    body = f"""<div class="card" data-style="post-card"><h1>{render.esc(p['title'])}</h1>
       <p class="meta">{date} · {render.esc(p['category'] or '未分类')} · 👁 {p['views']} 次浏览</p>
       <div style="margin:8px 0 16px;">{tags}</div>
       <div style="line-height:1.9;">{render.md(p['content'])}</div></div>"""
-    return Response.html(_page(p["title"], body))
+    return Response.html(_page(req, p["title"], body))
 
 
 @route("/category/<cid>")
 def category(req, cid):
     posts = db.list_posts(category_id=int(cid))
     items = "".join(render.post_item(p) for p in posts) or '<p class="meta">该分类暂无文章</p>'
-    return Response.html(_page("分类", f'<div class="card"><h1>🏷 分类文章</h1>{items}</div>'))
+    return Response.html(_page(req, "分类", f'<div class="card" data-style="category-card"><h1>🏷 分类文章</h1>{items}</div>'))
 
 
 @route("/archive")
 def archive(req):
-    groups = {}
-    for p in db.list_posts():
-        ym = time.strftime("%Y年%m月", time.localtime(p["created_at"]))
-        groups.setdefault(ym, []).append(p)
-    body = "".join(f'<div class="card"><h1>{ym}</h1>{"".join(render.post_item(p) for p in ps)}</div>'
-                   for ym, ps in groups.items()) or '<div class="card"><p class="meta">暂无文章</p></div>'
-    return Response.html(_page("归档", body))
+    config = site_pages.settings("archive")
+    return Response.html(_page(req, config["title"], site_pages.archive_content(config)))
 
 
 @route("/page/<slug>")
 def custom_page(req, slug):
     p = db.get_page(slug)
     if not p:
-        return Response.html(_page("404", "<div class='card'><h1>页面不存在</h1></div>"), status=404)
-    body = (f'<div class="card"><h1>{render.esc(p["title"])}</h1>'
+        return Response.html(_page(req, "404", "<div class='card'><h1>页面不存在</h1></div>"), status=404)
+    body = (f'<div class="card" data-style="page-card-{p["id"]}"><h1>{render.esc(p["title"])}</h1>'
             f'<div style="line-height:1.9;">{render.md(p["content"])}</div></div>')
-    return Response.html(_page(p["title"], body))
+    return Response.html(_page(req, p["title"], body))
 
 
 @route("/uploads/<name>")
 def uploads(req, name):
     """音频等上传文件服务，支持 HTTP Range（音频进度条可拖动）"""
-    path = os.path.join(db.UPLOAD_DIR, os.path.basename(name))  # basename 防目录穿越
+    name = unquote(name)
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        return Response.html("not found", status=404)
+    path = os.path.join(db.UPLOAD_DIR, name)
     if not os.path.isfile(path):
         return Response.html("not found", status=404)
-    size = os.path.getsize(path)
-    ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-    rng = req.headers.get("Range")
-    if rng:
-        m = re.match(r"bytes=(\d*)-(\d*)", rng)
-        start = int(m.group(1) or 0)
-        end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
-        with open(path, "rb") as f:
-            f.seek(start)
-            chunk = f.read(end - start + 1)
-        return Response(chunk, status=206, content_type=ctype,
-                        headers=[("Content-Range", f"bytes {start}-{end}/{size}"),
-                                 ("Accept-Ranges", "bytes")])
+    suffix = os.path.splitext(name)[1].lower()
+    media_types = {".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm"}
+    ctype = media_types.get(suffix) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+    headers = [("Accept-Ranges", "bytes")]
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", req.headers.get("Range", ""))
     with open(path, "rb") as f:
-        return Response(f.read(), content_type=ctype, headers=[("Accept-Ranges", "bytes")])
+        size = os.fstat(f.fileno()).st_size
+        if not match or not any(match.groups()):
+            if ctype.startswith("video/"):
+                return FileResponse(path, 0, size, content_type=ctype, headers=headers)
+            return Response(f.read(), content_type=ctype, headers=headers)
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(int(last), size - 1) if last else size - 1
+        else:
+            start = max(size - int(last), 0)
+            end = size - 1
+
+        if start > end:
+            return Response(status=416, content_type=ctype,
+                            headers=headers + [("Content-Range", f"bytes */{size}")])
+
+        headers.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+        length = end - start + 1
+        if ctype.startswith("video/"):
+            return FileResponse(path, start, length, status=206, content_type=ctype, headers=headers)
+        f.seek(start)
+        return Response(f.read(length), status=206, content_type=ctype, headers=headers)
 
 
 @route("/favicon.ico")

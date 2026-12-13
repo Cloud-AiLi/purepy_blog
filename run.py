@@ -1,6 +1,6 @@
 """PurePyBlog 启动入口：python run.py [--demo] [--port 8000]"""
 import argparse
-from blog import db, views, admin  # noqa: 导入即注册路由
+from blog import db, views, admin, members  # noqa: 导入即注册路由
 from blog.server import run
 
 
@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--demo", action="store_true", help="写入演示数据")
     args = parser.parse_args()
     db.init_db()
+    members.init()
     if args.demo:
         seed_demo()
     run(args.host, args.port)

@@ -104,12 +104,31 @@ class Response:
         return cls(text, status=status)
 
     @classmethod
-    def json(cls, data):
-        return cls(json.dumps(data, ensure_ascii=False), content_type="application/json")
+    def json(cls, data, status=200):
+        return cls(json.dumps(data, ensure_ascii=False), status=status, content_type="application/json")
 
     @classmethod
     def redirect(cls, location):
         return cls(b"", status=302, headers=[("Location", location)])
+
+
+class FileResponse(Response):
+    """Send an upload in bounded chunks, including byte-range requests."""
+
+    def __init__(self, path, offset, length, **kwargs):
+        super().__init__(**kwargs)
+        self.path, self.offset, self.length = path, offset, length
+
+    def send_to(self, stream):
+        with open(self.path, "rb") as source:
+            source.seek(self.offset)
+            remaining = self.length
+            while remaining:
+                chunk = source.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                stream.write(chunk)
+                remaining -= len(chunk)
 
 
 # ---------------- HTTP 处理器 ----------------
@@ -124,7 +143,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         try:
+            from . import members
             req = Request(self)
+            blocked = members.gate(req)
+            if blocked:
+                self._send(blocked)
+                return
             if req.method == "POST":
                 req.read_body()
             func, params = ROUTER.match(req.path, req.method)
@@ -144,12 +168,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, resp):
         self.send_response(resp.status)
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Vary", "Cookie")
         self.send_header("Content-Type", resp.content_type)
-        self.send_header("Content-Length", str(len(resp.body)))
+        file_response = isinstance(resp, FileResponse)
+        length = resp.length if file_response else len(resp.body)
+        self.send_header("Content-Length", str(length))
         for k, v in resp.headers:
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(resp.body)
+        if file_response:
+            resp.send_to(self.wfile)
+        else:
+            self.wfile.write(resp.body)
 
     def log_message(self, fmt, *args):
         print(f"[{self.log_date_time_string()}] {fmt % args}")
